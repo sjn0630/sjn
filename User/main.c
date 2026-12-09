@@ -1,68 +1,57 @@
 /**
   ******************************************************************************
   * @file    main.c
-  * @brief   蜂鸣器按 SOS 摩尔斯电码鸣叫 —— 野火 F103 指南者（STM32F103VET6）
+  * @brief   蜂鸣器 + RGB 七彩灯（野火 STM32F103 指南者 / STM32F103VET6）
   *
-  * 硬件（《野火_指南者原理图》第 3 页）：
-  *   PA8 --[R19 1K]--> Q4(NPN) 基极；
-  *   Q4 发射极 --> GND，Q4 集电极 --> 蜂鸣器 BEEP1 的 2 脚，BEEP1 的 1 脚 --> 3V3；
-  *   D6(IN4148) 跨接蜂鸣器两端，做续流保护。
-  *   => PA8 高电平 -> 三极管导通 -> 蜂鸣器响；PA8 低电平 -> 停。
+  * 硬件（见《野火_指南者原理图》2020-05-06 第 2、3 页）：
+  *   RGB 灯 D3/D4/D5 为共阳极，公共阳极接 3V3，三路阴极经限流电阻接 MCU：
+  *       红 R -> PB5（TIM3_CH2，串 470R）
+  *       绿 G -> PB0（TIM3_CH3，串 330R）
+  *       蓝 B -> PB1（TIM3_CH4，串 100R）
+  *     引脚输出低电平灯才亮，所以 PWM 极性用 TIM_OCPolarity_Low
   *
-  * 两种驱动方式，由下面的 BEEP_USE_PWM 选择：
-  *   0：有源蜂鸣器，PA8 直接输出高低电平（板载默认，建议先用这个）
-  *   1：无源蜂鸣器，PA8 复用为 TIM1_CH1，输出约 2.7kHz 方波
+  *   蜂鸣器：PA8 -> R19(1K) -> Q4(NPN) 基极；
+  *           BEEP1 的 1 脚接 3V3，2 脚接 Q4 集电极；D6 为续流二极管
+  *           PA8 输出高电平 -> 三极管导通 -> 蜂鸣器响
   *
-  * SOS 时序（1 个时间单位 = 200ms）：
-  *   点      ：响 1 单位 + 停 1 单位
-  *   划      ：响 3 单位 + 停 1 单位
-  *   字母间隔：停 3 单位（符号已含 1 单位，再补 2 单位）
-  *   单词间隔：停 7 单位（再补 6 单位）
-  *   S = ...    O = ---    S = ...
+  * 现象：
+  *   灯按色环连续渐变：红→黄→绿→青→蓝→紫→红，一圈约 6 秒；
+  *   每进入一种主色，蜂鸣器“嘀”一声（60ms）。
   ******************************************************************************
   */
 
 #include "stm32f10x.h"
 
-/* ======================= 驱动方式选择 ======================= */
-/* 0：有源蜂鸣器（给电平就响）—— 板载默认
- * 1：无源蜂鸣器（需要方波）  —— 记得把 Libraries/FWlib/src/stm32f10x_tim.c 加入工程
- */
-#define BEEP_USE_PWM    0
+/* ===================== 硬件引脚定义 ===================== */
+#define RGB_PORT_RCC    RCC_APB2Periph_GPIOB
+#define RGB_R_PIN       GPIO_Pin_5      /* 红：PB5  TIM3_CH2 */
+#define RGB_G_PIN       GPIO_Pin_0      /* 绿：PB0  TIM3_CH3 */
+#define RGB_B_PIN       GPIO_Pin_1      /* 蓝：PB1  TIM3_CH4 */
 
-/* ======================= 引脚与时钟 ========================= */
 #define BEEP_PORT       GPIOA
 #define BEEP_PIN        GPIO_Pin_8
-#define BEEP_GPIO_CLK   RCC_APB2Periph_GPIOA
-#define BEEP_TIM_CLK    RCC_APB2Periph_TIM1
+#define BEEP_PORT_RCC   RCC_APB2Periph_GPIOA
 
-/* 摩尔斯基本时间单位：改大整体变慢，改小整体变快 */
-#define MORSE_UNIT_MS   200U
-
-/* ======================= 开关宏 ============================= */
-#if (BEEP_USE_PWM == 0)
-
+/* 蜂鸣器为 NPN 三极管驱动：高电平响 */
 #define BEEP_ON()       GPIO_SetBits(BEEP_PORT, BEEP_PIN)
 #define BEEP_OFF()      GPIO_ResetBits(BEEP_PORT, BEEP_PIN)
 
-#else
+/* ===================== PWM 参数 ===================== */
+/* TIM3 时钟 72MHz：72MHz / 72 = 1MHz 计数，1000 级占空比 -> 1kHz PWM */
+#define PWM_PSC         72U
+#define PWM_ARR         1000U
+#define DUTY_FULL       1000U
 
-/* 72MHz / 72 = 1MHz 计数；1MHz / 370 ≈ 2.7kHz；比较值 185 -> 50% 占空比 */
-#define BEEP_PWM_PSC    72U
-#define BEEP_PWM_ARR    370U
-#define BEEP_PWM_CCR    185U
-
-#define BEEP_ON()   do { TIM_Cmd(TIM1, ENABLE);  TIM_CtrlPWMOutputs(TIM1, ENABLE);  } while (0)
-#define BEEP_OFF()  do { TIM_Cmd(TIM1, DISABLE); TIM_CtrlPWMOutputs(TIM1, DISABLE); } while (0)
-
-#endif
+/* 色环：0~5999，6 个扇区，每扇区 1000 */
+#define HUE_MAX         6000U
+#define HUE_STEP        20U
 
 /* ---------------------------------------------------------------- */
-/* SysTick 轮询延时（不开中断，不占用中断资源）                       */
+/* 毫秒延时（SysTick 轮询，不占中断）                                */
 /* ---------------------------------------------------------------- */
 static void delay_ms(uint32_t ms)
 {
-    SysTick->LOAD = SystemCoreClock / 1000U - 1U;   /* 计满 1ms */
+    SysTick->LOAD = SystemCoreClock / 1000U - 1U;
     SysTick->VAL  = 0U;
     SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
 
@@ -78,16 +67,57 @@ static void delay_ms(uint32_t ms)
 }
 
 /* ---------------------------------------------------------------- */
-/* 初始化：上电默认不响                                              */
+/* RGB 灯初始化：PB5/PB0/PB1 复用推挽，TIM3 三通道 PWM                */
 /* ---------------------------------------------------------------- */
-#if (BEEP_USE_PWM == 0)
+static void rgb_init(void)
+{
+    GPIO_InitTypeDef        GPIO_InitStructure;
+    TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure;
+    TIM_OCInitTypeDef       TIM_OCInitStructure;
 
-/* 有源蜂鸣器：PA8 普通推挽输出 */
+    RCC_APB2PeriphClockCmd(RGB_PORT_RCC, ENABLE);
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
+
+    GPIO_InitStructure.GPIO_Pin   = RGB_R_PIN | RGB_G_PIN | RGB_B_PIN;
+    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOB, &GPIO_InitStructure);
+
+    TIM_TimeBaseStructure.TIM_Prescaler     = PWM_PSC - 1U;
+    TIM_TimeBaseStructure.TIM_Period        = PWM_ARR - 1U;
+    TIM_TimeBaseStructure.TIM_ClockDivision = TIM_CKD_DIV1;
+    TIM_TimeBaseStructure.TIM_CounterMode   = TIM_CounterMode_Up;
+    TIM_TimeBaseInit(TIM3, &TIM_TimeBaseStructure);
+
+    TIM_OCInitStructure.TIM_OCMode      = TIM_OCMode_PWM1;
+    TIM_OCInitStructure.TIM_OutputState = TIM_OutputState_Enable;
+    TIM_OCInitStructure.TIM_Pulse       = 0U;
+    TIM_OCInitStructure.TIM_OCPolarity  = TIM_OCPolarity_Low;   /* 共阳极：低电平亮 */
+
+    TIM_OC2Init(TIM3, &TIM_OCInitStructure);    /* 红 */
+    TIM_OC3Init(TIM3, &TIM_OCInitStructure);    /* 绿 */
+    TIM_OC4Init(TIM3, &TIM_OCInitStructure);    /* 蓝 */
+
+    TIM_OC2PreloadConfig(TIM3, TIM_OCPreload_Enable);
+    TIM_OC3PreloadConfig(TIM3, TIM_OCPreload_Enable);
+    TIM_OC4PreloadConfig(TIM3, TIM_OCPreload_Enable);
+    TIM_ARRPreloadConfig(TIM3, ENABLE);
+
+    TIM_SetCompare2(TIM3, 0U);
+    TIM_SetCompare3(TIM3, 0U);
+    TIM_SetCompare4(TIM3, 0U);
+
+    TIM_Cmd(TIM3, ENABLE);
+}
+
+/* ---------------------------------------------------------------- */
+/* 蜂鸣器初始化：PA8 推挽输出，默认不响                               */
+/* ---------------------------------------------------------------- */
 static void beep_init(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure;
 
-    RCC_APB2PeriphClockCmd(BEEP_GPIO_CLK, ENABLE);
+    RCC_APB2PeriphClockCmd(BEEP_PORT_RCC, ENABLE);
 
     GPIO_InitStructure.GPIO_Pin   = BEEP_PIN;
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_Out_PP;
@@ -97,108 +127,69 @@ static void beep_init(void)
     BEEP_OFF();
 }
 
-#else
-
-/* 无源蜂鸣器：PA8 复用为 TIM1_CH1，PWM 输出方波 */
-static void beep_init(void)
-{
-    GPIO_InitTypeDef        GPIO_InitStructure;
-    TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure;
-    TIM_OCInitTypeDef       TIM_OCInitStructure;
-
-    RCC_APB2PeriphClockCmd(BEEP_GPIO_CLK | BEEP_TIM_CLK, ENABLE);
-
-    GPIO_InitStructure.GPIO_Pin   = BEEP_PIN;
-    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF_PP;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(BEEP_PORT, &GPIO_InitStructure);
-
-    TIM_TimeBaseStructure.TIM_Prescaler     = BEEP_PWM_PSC - 1U;
-    TIM_TimeBaseStructure.TIM_Period        = BEEP_PWM_ARR - 1U;
-    TIM_TimeBaseStructure.TIM_ClockDivision = TIM_CKD_DIV1;
-    TIM_TimeBaseStructure.TIM_CounterMode   = TIM_CounterMode_Up;
-    TIM_TimeBaseInit(TIM1, &TIM_TimeBaseStructure);
-
-    TIM_OCInitStructure.TIM_OCMode      = TIM_OCMode_PWM1;
-    TIM_OCInitStructure.TIM_OutputState = TIM_OutputState_Enable;
-    TIM_OCInitStructure.TIM_Pulse       = BEEP_PWM_CCR;
-    TIM_OCInitStructure.TIM_OCPolarity  = TIM_OCPolarity_High;
-    TIM_OC1Init(TIM1, &TIM_OCInitStructure);
-
-    TIM_OC1PreloadConfig(TIM1, TIM_OCPreload_Enable);
-    TIM_ARRPreloadConfig(TIM1, ENABLE);
-
-    BEEP_OFF();
-}
-
-#endif
-
 /* ---------------------------------------------------------------- */
-/* 摩尔斯码基本元素                                                  */
+/* 按色环角度输出颜色：hue 0~5999                                    */
 /* ---------------------------------------------------------------- */
-static void beep_for(uint32_t ms)
+static void rgb_show(uint16_t hue)
 {
-    BEEP_ON();
-    delay_ms(ms);
-    BEEP_OFF();
-}
+    uint16_t sector = hue / 1000U;          /* 0~5 */
+    uint16_t frac   = hue % 1000U;          /* 0~999 */
+    uint16_t up     = frac;                 /* 0 -> 1000   */
+    uint16_t down   = DUTY_FULL - frac;     /* 1000 -> 0   */
+    uint16_t r = 0U, g = 0U, b = 0U;
 
-/* 点：响 1 单位 + 停 1 单位 */
-static void morse_dot(void)
-{
-    beep_for(MORSE_UNIT_MS);
-    delay_ms(MORSE_UNIT_MS);
-}
+    switch (sector)
+    {
+        case 0U:  r = DUTY_FULL; g = up;   b = 0U;  break;   /* 红 -> 黄 */
+        case 1U:  r = down; g = DUTY_FULL; b = 0U;  break;   /* 黄 -> 绿 */
+        case 2U:  r = 0U;  g = DUTY_FULL; b = up;   break;   /* 绿 -> 青 */
+        case 3U:  r = 0U;  g = down; b = DUTY_FULL; break;   /* 青 -> 蓝 */
+        case 4U:  r = up;  g = 0U;  b = DUTY_FULL;  break;   /* 蓝 -> 紫 */
+        default:  r = DUTY_FULL; g = 0U; b = down;  break;   /* 紫 -> 红 */
+    }
 
-/* 划：响 3 单位 + 停 1 单位 */
-static void morse_dash(void)
-{
-    beep_for(3U * MORSE_UNIT_MS);
-    delay_ms(MORSE_UNIT_MS);
-}
-
-/* 字母间隔补 2 单位（加上符号后的 1 单位，共 3 单位） */
-static void morse_letter_gap(void)
-{
-    delay_ms(2U * MORSE_UNIT_MS);
-}
-
-/* 单词间隔补 6 单位（加上符号后的 1 单位，共 7 单位） */
-static void morse_word_gap(void)
-{
-    delay_ms(6U * MORSE_UNIT_MS);
+    TIM_SetCompare2(TIM3, r);   /* PB5 红 */
+    TIM_SetCompare3(TIM3, g);   /* PB0 绿 */
+    TIM_SetCompare4(TIM3, b);   /* PB1 蓝 */
 }
 
 /* ---------------------------------------------------------------- */
-/* 完整一遍 SOS：三点、三划、三点                                     */
+/* 主函数                                                             */
 /* ---------------------------------------------------------------- */
-static void beep_sos(void)
-{
-    /* S：... */
-    morse_dot();
-    morse_dot();
-    morse_dot();
-    morse_letter_gap();
-
-    /* O：--- */
-    morse_dash();
-    morse_dash();
-    morse_dash();
-    morse_letter_gap();
-
-    /* S：... */
-    morse_dot();
-    morse_dot();
-    morse_dot();
-    morse_word_gap();
-}
-
 int main(void)
 {
+    uint16_t hue         = 0U;
+    uint16_t last_sector = 0xFFFFU;
+
+    rgb_init();
     beep_init();
+
+    /* 开机提示音 */
+    BEEP_ON();
+    delay_ms(120U);
+    BEEP_OFF();
 
     while (1)
     {
-        beep_sos();
+        uint16_t sector;
+
+        rgb_show(hue);
+
+        sector = hue / 1000U;
+        if (sector != last_sector)          /* 进入一种主色，响一声 */
+        {
+            last_sector = sector;
+            BEEP_ON();
+            delay_ms(60U);
+            BEEP_OFF();
+        }
+
+        hue += HUE_STEP;
+        if (hue >= HUE_MAX)
+        {
+            hue = 0U;
+        }
+
+        delay_ms(20U);                      /* 每 20ms 走一步，一圈约 6 秒 */
     }
 }
