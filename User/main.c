@@ -1,7 +1,8 @@
 /**
   ******************************************************************************
   * @file    main.c
-  * @brief   K1 触发 SOS 蜂鸣，K2 开关七彩灯（野火 STM32F103 指南者 / STM32F103VET6）
+  * @brief   K1/K2 外部中断控制：K1 触发 SOS 蜂鸣，K2 开关七彩灯
+  *          （野火 STM32F103 指南者 / STM32F103VET6）
   *
   * 硬件连接（依据《野火_指南者原理图_2020-05-06.pdf》）：
   *   KEY1 -> PA0 ：4.7K 下拉到 GND，按键另一端接 3V3，按下为高电平
@@ -14,6 +15,13 @@
   *
   *   蜂鸣器：PA8 -> R19(1K) -> Q4(NPN) 基极
   *           PA8 输出高电平 -> 三极管导通 -> 蜂鸣器响
+  *
+  * 控制方式：
+  *   K1 接 EXTI0（PA0，上升沿中断）
+  *   K2 接 EXTI13（PC13，上升沿中断）
+  *   SysTick 1ms 中断提供系统时基，每 10ms 推进一次 SOS 时序
+  *   中断只负责“记下按键事件”，具体开关动作在主循环里完成，避免在中断里
+  *   做耗时的 GPIO 重配置
   *
   * 功能：
   *   K1 按一下 -> 蜂鸣器发出一次完整 SOS（三短、三长、三短）；播放中再按一下 -> 立即停止
@@ -57,8 +65,13 @@
 #define HUE_STEP        20U      /* 色相步进 */
 #define HUE_PERIOD_MS   20U      /* 20ms 更新一次色相，一圈约 6 秒 */
 
-#define LOOP_MS         10U      /* 主循环 10ms 一拍 */
-#define KEY_FILTER_CNT  5U       /* 连续 5 拍（50ms）一致才认为按键状态有效 */
+#define KEY_DEBOUNCE_MS 50U      /* 两次有效按下之间至少间隔 50ms */
+#define TICK_MS         1U       /* SysTick 1ms 中断 */
+#define SOS_TICK_MS     10U      /* SOS 每 10ms 推进一段 */
+
+/* EXTI 线掩码，直接操作寄存器，避免依赖 stm32f10x_exti.c */
+#define EXTI_LINE_0     ((uint32_t)0x00000001U)
+#define EXTI_LINE_13    ((uint32_t)0x00002000U)
 
 /* SOS 摩尔斯时序：1 个单位 = 200ms */
 #define MORSE_UNIT_MS   200U
@@ -85,55 +98,23 @@ static const uint16_t sos_time[SOS_SEGMENTS] =
     DOT_MS, GAP_MS,  DOT_MS, GAP_MS,  DOT_MS, WORD_GAP_MS
 };
 
-static uint8_t  sos_on      = 0U;   /* 1-正在循环发送 SOS */
-static uint8_t  sos_playing = 0U;   /* 1-当前有鸣叫序列在走 */
-static uint16_t sos_index   = 0U;   /* 当前段序号 */
-static uint16_t sos_remain  = 0U;   /* 当前段剩余时间（ms） */
+/* ==================== 全局状态 ==================== */
+/* SysTick 维护的毫秒计数 */
+static volatile uint32_t ms_ticks = 0U;
 
-/* ==================== 按键消抖 ==================== */
-typedef struct
-{
-    uint8_t stable;   /* 消抖后的状态：1-按下，0-松开 */
-    uint8_t count;    /* 与当前状态相反的连续次数 */
-} KeyState;
+/* 外部中断置位、主循环清除的按键事件 */
+static volatile uint8_t key1_event = 0U;
+static volatile uint8_t key2_event = 0U;
 
-/* 每 10ms 调用一次；返回 1 表示消抖后状态发生了变化 */
-static uint8_t key_filter(KeyState *key, uint8_t raw_down)
-{
-    if (raw_down != key->stable)
-    {
-        key->count++;
-        if (key->count >= KEY_FILTER_CNT)
-        {
-            key->stable = raw_down;
-            key->count  = 0U;
-            return 1U;
-        }
-    }
-    else
-    {
-        key->count = 0U;
-    }
-    return 0U;
-}
+/* 每个按键上一次被接受的时间，用于中断里做 50ms 消抖 */
+static uint32_t key1_last_ms = 0U;
+static uint32_t key2_last_ms = 0U;
 
-/* ==================== 延时 ==================== */
-static void delay_ms(uint32_t ms)
-{
-    SysTick->LOAD = SystemCoreClock / 1000U - 1U;
-    SysTick->VAL  = 0U;
-    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
-
-    while (ms != 0U)
-    {
-        while ((SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk) == 0U)
-        {
-        }
-        ms--;
-    }
-
-    SysTick->CTRL = 0U;
-}
+/* SOS 状态机（SysTick 中断和主循环都会访问，加 volatile） */
+static volatile uint8_t  sos_on      = 0U;   /* 1-用户请求 SOS */
+static volatile uint8_t  sos_playing = 0U;   /* 1-当前有鸣叫序列在走 */
+static volatile uint16_t sos_index   = 0U;   /* 当前段序号 */
+static volatile uint16_t sos_remain  = 0U;   /* 当前段剩余时间（ms） */
 
 /* ==================== 蜂鸣器 ==================== */
 static void beep_init(void)
@@ -150,12 +131,12 @@ static void beep_init(void)
     BEEP_OFF();
 }
 
-/* ==================== 按键 ==================== */
+/* ==================== 按键 + EXTI 初始化 ==================== */
 static void key_init(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure;
 
-    RCC_APB2PeriphClockCmd(KEY_RCC, ENABLE);
+    RCC_APB2PeriphClockCmd(KEY_RCC | RCC_APB2Periph_AFIO, ENABLE);
 
     /* 外部 4.7K 下拉 + 内部下拉，双重保证松开时为低电平 */
     GPIO_InitStructure.GPIO_Pin  = KEY1_PIN;
@@ -164,6 +145,31 @@ static void key_init(void)
 
     GPIO_InitStructure.GPIO_Pin  = KEY2_PIN;
     GPIO_Init(KEY2_PORT, &GPIO_InitStructure);
+
+    /* PA0 接到 EXTI0，PC13 接到 EXTI13 */
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource0);
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOC, GPIO_PinSource13);
+
+    /* 按键按下是由低变高，因此只开上升沿触发 */
+    EXTI->IMR  |= (EXTI_LINE_0 | EXTI_LINE_13);
+    EXTI->RTSR |= (EXTI_LINE_0 | EXTI_LINE_13);
+    EXTI->FTSR &= ~(EXTI_LINE_0 | EXTI_LINE_13);
+
+    /* 清除可能残留的挂起标志 */
+    EXTI->PR = (EXTI_LINE_0 | EXTI_LINE_13);
+
+    /* EXTI 优先级高于 SysTick，保证按键能被及时响应 */
+    NVIC_SetPriority(EXTI0_IRQn, 1U);
+    NVIC_EnableIRQ(EXTI0_IRQn);
+    NVIC_SetPriority(EXTI15_10_IRQn, 1U);
+    NVIC_EnableIRQ(EXTI15_10_IRQn);
+}
+
+/* ==================== SysTick 1ms 时基 ==================== */
+static void systick_init(void)
+{
+    (void)SysTick_Config(SystemCoreClock / 1000U);
+    NVIC_SetPriority(SysTick_IRQn, 3U);
 }
 
 /* ==================== RGB 彩灯 ==================== */
@@ -272,7 +278,8 @@ static void rgb_off(void)
 /* ==================== SOS 状态机 ==================== */
 static void sos_restart(void)
 {
-    sos_playing = 1U;
+    /* 先清 playing，配置完再置 1，避免 SysTick 在配置中途推进状态 */
+    sos_playing = 0U;
     sos_index   = 0U;
     sos_remain  = sos_time[0];
 
@@ -284,6 +291,8 @@ static void sos_restart(void)
     {
         BEEP_OFF();
     }
+
+    sos_playing = 1U;
 }
 
 static void sos_stop(void)
@@ -295,7 +304,7 @@ static void sos_stop(void)
     BEEP_OFF();
 }
 
-/* 每 10ms 调用一次，按时间推进 SOS 各段 */
+/* 每 10ms 由 SysTick 中断调用一次，按时间推进 SOS 各段 */
 static void sos_tick(void)
 {
     if (sos_playing == 0U)
@@ -303,13 +312,13 @@ static void sos_tick(void)
         return;
     }
 
-    if (sos_remain > LOOP_MS)
+    if (sos_remain > SOS_TICK_MS)
     {
-        sos_remain -= LOOP_MS;
+        sos_remain -= SOS_TICK_MS;
         return;
     }
 
-    /* 当前段结束，进入下一段；一轮结束后从头循环 */
+    /* 当前段结束，进入下一段；整轮结束后停止（只发一遍） */
     sos_index++;
     if (sos_index >= SOS_SEGMENTS)
     {
@@ -331,29 +340,90 @@ static void sos_tick(void)
     }
 }
 
+/* ==================== 外部中断服务函数 ==================== */
+/* PA0：K1 */
+void EXTI0_IRQHandler(void)
+{
+    uint32_t now;
+
+    if ((EXTI->PR & EXTI_LINE_0) == 0U)
+    {
+        return;
+    }
+
+    EXTI->PR = EXTI_LINE_0;          /* 写 1 清除挂起位 */
+
+    now = ms_ticks;
+    if ((now - key1_last_ms) >= KEY_DEBOUNCE_MS)
+    {
+        if (KEY1_DOWN() != 0U)       /* 确认按下时仍为高电平 */
+        {
+            key1_last_ms = now;
+            key1_event   = 1U;
+        }
+    }
+}
+
+/* EXTI10~15 共用向量，这里只处理 PC13：K2 */
+void EXTI15_10_IRQHandler(void)
+{
+    uint32_t now;
+
+    if ((EXTI->PR & EXTI_LINE_13) == 0U)
+    {
+        return;
+    }
+
+    EXTI->PR = EXTI_LINE_13;         /* 写 1 清除挂起位 */
+
+    now = ms_ticks;
+    if ((now - key2_last_ms) >= KEY_DEBOUNCE_MS)
+    {
+        if (KEY2_DOWN() != 0U)
+        {
+            key2_last_ms = now;
+            key2_event   = 1U;
+        }
+    }
+}
+
+/* ==================== SysTick 中断 ==================== */
+void SysTick_Handler(void)
+{
+    static uint8_t tick10 = 0U;
+
+    ms_ticks++;
+
+    tick10++;
+    if (tick10 >= (SOS_TICK_MS / TICK_MS))
+    {
+        tick10 = 0U;
+        sos_tick();                  /* 每 10ms 推进一次 SOS */
+    }
+}
+
 /* ==================== 主函数 ==================== */
 int main(void)
 {
-    KeyState key1 = {0U, 0U};
-    KeyState key2 = {0U, 0U};
+    uint8_t  rgb_on       = 0U;      /* 七彩灯开关标志：0-灭，1-亮 */
+    uint16_t hue          = 0U;      /* 当前色相 */
+    uint32_t last_hue_ms  = 0U;      /* 上一次色相更新时间 */
 
-    uint8_t  rgb_on = 0U;      /* 七彩灯开关标志：0-灭，1-亮 */
-    uint16_t hue    = 0U;      /* 当前色相 */
-    uint16_t cnt    = 0U;      /* 色相更新计时 */
+    rgb_init();                      /* 上电默认熄灭 */
+    beep_init();                     /* 上电默认不响 */
+    systick_init();                  /* 启动 1ms 系统时基 */
+    key_init();                      /* 配置 PA0/PC13 上升沿中断 */
 
-    rgb_init();                /* 上电默认熄灭 */
-    beep_init();               /* 上电默认不响 */
-    key_init();
-
-    /* 以当前电平作为初始状态，避免上电瞬间误触发 */
-    key1.stable = (uint8_t)(KEY1_DOWN() ? 1U : 0U);
-    key2.stable = (uint8_t)(KEY2_DOWN() ? 1U : 0U);
+    /* 允许上电后立刻按 K1/K2（否则前 50ms 内会被消抖逻辑忽略） */
+    key1_last_ms = ms_ticks - KEY_DEBOUNCE_MS;
+    key2_last_ms = ms_ticks - KEY_DEBOUNCE_MS;
 
     while (1)
     {
-        /* ---- K1：按一下开始循环 SOS，再按一下停止 ---- */
-        if ((key_filter(&key1, KEY1_DOWN()) != 0U) && (key1.stable != 0U))
+        /* ---- K1：按一下开始 SOS，播放中再按一下停止 ---- */
+        if (key1_event != 0U)
         {
+            key1_event = 0U;
             sos_on = (uint8_t)(sos_on ^ 1U);
 
             if (sos_on != 0U)
@@ -367,28 +437,34 @@ int main(void)
         }
 
         /* ---- K2：按一下亮，再按一下灭 ---- */
-        if ((key_filter(&key2, KEY2_DOWN()) != 0U) && (key2.stable != 0U))
+        if (key2_event != 0U)
         {
+            key2_event = 0U;
             rgb_on = (uint8_t)(rgb_on ^ 1U);
 
             if (rgb_on != 0U)
             {
-                rgb_pins_af();   /* 引脚交给 TIM3 的 CH2/CH3/CH4 */
-                rgb_show(hue);   /* 立即亮起当前颜色 */
+                rgb_pins_af();           /* 引脚交给 TIM3 的 CH2/CH3/CH4 */
+                rgb_show(hue);           /* 立即亮起当前颜色 */
+                hue += HUE_STEP;
+                if (hue >= HUE_MAX)
+                {
+                    hue = 0U;
+                }
+                last_hue_ms = ms_ticks;
             }
             else
             {
-                rgb_off();       /* 占空比清零并强制引脚为高 */
+                rgb_off();               /* 占空比清零并强制引脚为高 */
             }
         }
 
         /* ---- 七彩渐变：每 20ms 更新一次色相 ---- */
         if (rgb_on != 0U)
         {
-            cnt++;
-            if (cnt >= (HUE_PERIOD_MS / LOOP_MS))
+            if ((ms_ticks - last_hue_ms) >= HUE_PERIOD_MS)
             {
-                cnt = 0U;
+                last_hue_ms = ms_ticks;
                 rgb_show(hue);
                 hue += HUE_STEP;
                 if (hue >= HUE_MAX)
@@ -397,14 +473,5 @@ int main(void)
                 }
             }
         }
-        else
-        {
-            cnt = 0U;
-        }
-
-        /* ---- SOS 鸣叫推进 ---- */
-        sos_tick();
-
-        delay_ms(LOOP_MS);
     }
 }
