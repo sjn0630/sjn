@@ -1,31 +1,30 @@
 /**
   ******************************************************************************
   * @file    main.c
-  * @brief   K1/K2 外部中断控制：K1 触发 SOS 蜂鸣，K2 开关七彩灯
+  * @brief   串口（USART1）+ 按键 控制蜂鸣器 SOS 与七彩灯
   *          （野火 STM32F103 指南者 / STM32F103VET6）
   *
   * 硬件连接（依据《野火_指南者原理图_2020-05-06.pdf》）：
-  *   KEY1 -> PA0 ：4.7K 下拉到 GND，按键另一端接 3V3，按下为高电平
-  *   KEY2 -> PC13：4.7K 下拉到 GND，按键另一端接 3V3，按下为高电平
+  *   串口 USART1：PA9 = TX，PA10 = RX，经板载 CH340 接到电脑（COM3），115200 8N1
+  *   蜂鸣器：PA8 -> R19(1K) -> Q4(NPN) 基极；PA8 高电平响（有源蜂鸣器）
+  *   按键：KEY1 = PA0，KEY2 = PC13；外部 4.7K 下拉，按下为高电平
   *
   *   RGB 彩灯（共阳极，阳极接 3V3，引脚输出低电平点亮）
   *       红 R -> PB5（TIM3_CH2，必须开启 TIM3 部分重映射，否则红灯不受控）
   *       绿 G -> PB0（TIM3_CH3）
   *       蓝 B -> PB1（TIM3_CH4）
   *
-  *   蜂鸣器：PA8 -> R19(1K) -> Q4(NPN) 基极
-  *           PA8 输出高电平 -> 三极管导通 -> 蜂鸣器响
+  * 串口指令（单个字符，回车/换行自动忽略）：
+  *   回响：收到任意字符都会把这个字符原样送回（char 型），方便串口助手观察
+  *   1 -> 蜂鸣器 SOS：发一次完整三短三长三短，再发一次立即停止
+  *   2 -> 七彩灯：开 / 关
+  *   h 或 ? -> 打印指令表
   *
-  * 控制方式：
-  *   K1 接 EXTI0（PA0，上升沿中断）
-  *   K2 接 EXTI13（PC13，上升沿中断）
-  *   SysTick 1ms 中断提供系统时基，每 10ms 推进一次 SOS 时序
-  *   中断只负责“记下按键事件”，具体开关动作在主循环里完成，避免在中断里
-  *   做耗时的 GPIO 重配置
-  *
-  * 功能：
-  *   K1 按一下 -> 蜂鸣器发出一次完整 SOS（三短、三长、三短）；播放中再按一下 -> 立即停止
-  *   K2 按一下 -> 七彩灯亮并渐变；再按一下 -> 熄灭
+  * 中断资源：
+  *   USART1_IRQn     ：收到一个字节就存入环形缓冲
+  *   EXTI0_IRQn      ：K1（PA0）上升沿
+  *   EXTI15_10_IRQn  ：K2（PC13）上升沿
+  *   SysTick_IRQn    ：1ms 时基，每 10ms 推进一次 SOS 时序
   ******************************************************************************
   */
 
@@ -48,6 +47,18 @@
 
 #define KEY1_DOWN()     (GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN) == Bit_SET)
 #define KEY2_DOWN()     (GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN) == Bit_SET)
+
+/* 串口：USART1，PA9=TX，PA10=RX */
+#define UART            USART1
+#define UART_RCC        RCC_APB2Periph_USART1
+#define UART_PORT       GPIOA
+#define UART_TX_PIN     GPIO_Pin_9
+#define UART_RX_PIN     GPIO_Pin_10
+#define UART_BAUD       115200U
+#define RX_BUF_SIZE     32U
+#define UART_ECHO_ENABLE 1U       /* 1-开启串口回响(echo)，0-关闭 */
+#define UART_ERR_HINT   0U        /* 1-未知字符额外回 ERR，0-只回响不打扰 */
+#define UART_CMD_ENABLE  0U       /* 1-启用 1/2/h 指令；0-纯回显，收到什么回什么 */
 
 /* RGB 彩灯：共阳，低电平点亮，PWM 由 TIM3 的 CH2/CH3/CH4 输出 */
 #define RGB_PORT        GPIOB
@@ -99,22 +110,25 @@ static const uint16_t sos_time[SOS_SEGMENTS] =
 };
 
 /* ==================== 全局状态 ==================== */
-/* SysTick 维护的毫秒计数 */
-static volatile uint32_t ms_ticks = 0U;
+static volatile uint32_t ms_ticks = 0U;      /* SysTick 毫秒计数 */
 
-/* 外部中断置位、主循环清除的按键事件 */
-static volatile uint8_t key1_event = 0U;
-static volatile uint8_t key2_event = 0U;
-
-/* 每个按键上一次被接受的时间，用于中断里做 50ms 消抖 */
+static volatile uint8_t  key1_event = 0U;    /* 中断置位、主循环清除 */
+static volatile uint8_t  key2_event = 0U;
 static uint32_t key1_last_ms = 0U;
 static uint32_t key2_last_ms = 0U;
 
-/* SOS 状态机（SysTick 中断和主循环都会访问，加 volatile） */
 static volatile uint8_t  sos_on      = 0U;   /* 1-用户请求 SOS */
 static volatile uint8_t  sos_playing = 0U;   /* 1-当前有鸣叫序列在走 */
-static volatile uint16_t sos_index   = 0U;   /* 当前段序号 */
-static volatile uint16_t sos_remain  = 0U;   /* 当前段剩余时间（ms） */
+static volatile uint16_t sos_index   = 0U;
+static volatile uint16_t sos_remain  = 0U;
+
+static volatile uint8_t  rx_buf[RX_BUF_SIZE];/* 串口接收环形缓冲 */
+static volatile uint8_t  rx_head = 0U;
+static volatile uint8_t  rx_tail = 0U;
+
+static uint8_t  rgb_on      = 0U;            /* 七彩灯开关 */
+static uint16_t hue         = 0U;            /* 当前色相 */
+static uint32_t last_hue_ms = 0U;
 
 /* ==================== 蜂鸣器 ==================== */
 static void beep_init(void)
@@ -129,6 +143,69 @@ static void beep_init(void)
     GPIO_Init(BEEP_PORT, &GPIO_InitStructure);
 
     BEEP_OFF();
+}
+
+/* ==================== 串口 USART1 ==================== */
+static void uart_send_char(uint8_t ch)
+{
+    while (USART_GetFlagStatus(UART, USART_FLAG_TXE) == RESET)
+    {
+    }
+    USART_SendData(UART, (uint16_t)ch);
+}
+
+static void uart_send_str(const char *str)
+{
+    while (*str != '\0')
+    {
+        uart_send_char((uint8_t)(*str));
+        str++;
+    }
+}
+
+/* 从环形缓冲取一个字节，返回 1 表示取到 */
+static uint8_t uart_read_char(uint8_t *ch)
+{
+    if (rx_head == rx_tail)
+    {
+        return 0U;
+    }
+
+    *ch = rx_buf[rx_tail];
+    rx_tail = (uint8_t)((rx_tail + 1U) % RX_BUF_SIZE);
+    return 1U;
+}
+
+static void uart_init(void)
+{
+    GPIO_InitTypeDef  GPIO_InitStructure;
+    USART_InitTypeDef USART_InitStructure;
+
+    RCC_APB2PeriphClockCmd(UART_RCC | RCC_APB2Periph_GPIOA, ENABLE);
+
+    GPIO_InitStructure.GPIO_Pin   = UART_TX_PIN;
+    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(UART_PORT, &GPIO_InitStructure);
+
+    GPIO_InitStructure.GPIO_Pin  = UART_RX_PIN;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
+    GPIO_Init(UART_PORT, &GPIO_InitStructure);
+
+    USART_InitStructure.USART_BaudRate            = UART_BAUD;
+    USART_InitStructure.USART_WordLength          = USART_WordLength_8b;
+    USART_InitStructure.USART_StopBits            = USART_StopBits_1;
+    USART_InitStructure.USART_Parity              = USART_Parity_No;
+    USART_InitStructure.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
+    USART_InitStructure.USART_Mode                = USART_Mode_Rx | USART_Mode_Tx;
+    USART_Init(UART, &USART_InitStructure);
+
+    USART_ITConfig(UART, USART_IT_RXNE, ENABLE);
+
+    NVIC_SetPriority(USART1_IRQn, 2U);
+    NVIC_EnableIRQ(USART1_IRQn);
+
+    USART_Cmd(UART, ENABLE);
 }
 
 /* ==================== 按键 + EXTI 初始化 ==================== */
@@ -150,15 +227,13 @@ static void key_init(void)
     GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource0);
     GPIO_EXTILineConfig(GPIO_PortSourceGPIOC, GPIO_PinSource13);
 
-    /* 按键按下是由低变高，因此只开上升沿触发 */
+    /* 按键按下是由低变高，只开上升沿触发 */
     EXTI->IMR  |= (EXTI_LINE_0 | EXTI_LINE_13);
     EXTI->RTSR |= (EXTI_LINE_0 | EXTI_LINE_13);
     EXTI->FTSR &= ~(EXTI_LINE_0 | EXTI_LINE_13);
 
-    /* 清除可能残留的挂起标志 */
     EXTI->PR = (EXTI_LINE_0 | EXTI_LINE_13);
 
-    /* EXTI 优先级高于 SysTick，保证按键能被及时响应 */
     NVIC_SetPriority(EXTI0_IRQn, 1U);
     NVIC_EnableIRQ(EXTI0_IRQn);
     NVIC_SetPriority(EXTI15_10_IRQn, 1U);
@@ -173,7 +248,6 @@ static void systick_init(void)
 }
 
 /* ==================== RGB 彩灯 ==================== */
-/* 三路引脚切到定时器复用输出 */
 static void rgb_pins_af(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure;
@@ -184,7 +258,6 @@ static void rgb_pins_af(void)
     GPIO_Init(RGB_PORT, &GPIO_InitStructure);
 }
 
-/* 三路引脚切到普通输出并输出高电平：共阳彩灯关断 */
 static void rgb_pins_off(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure;
@@ -205,13 +278,9 @@ static void rgb_init(void)
     RCC_APB2PeriphClockCmd(RGB_RCC | RGB_AFIO_RCC, ENABLE);
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
 
-    /* PB5 作为 TIM3_CH2 必须部分重映射：
-     *   TIM3_CH1 -> PB4，TIM3_CH2 -> PB5，TIM3_CH3 -> PB0，TIM3_CH4 -> PB1
-     * 不做这一步，PB5 不受 TIM3 控制，红灯会一直亮。
-     */
+    /* PB5 作为 TIM3_CH2 必须部分重映射，否则红灯不受 TIM3 控制而常亮 */
     GPIO_PinRemapConfig(GPIO_PartialRemap_TIM3, ENABLE);
 
-    /* 先把引脚输出高，保证上电瞬间彩灯是灭的 */
     rgb_pins_off();
 
     TIM_TimeBaseStructure.TIM_Prescaler     = PWM_PSC;
@@ -242,10 +311,10 @@ static void rgb_init(void)
 }
 
 /* 按色相输出颜色：hue 0~5999 -> 红-黄-绿-青-蓝-紫-红 */
-static void rgb_show(uint16_t hue)
+static void rgb_show(uint16_t h)
 {
-    uint16_t sector = hue / 1000U;
-    uint16_t frac   = hue % 1000U;
+    uint16_t sector = h / 1000U;
+    uint16_t frac   = h % 1000U;
     uint16_t up     = frac;
     uint16_t down   = DUTY_FULL - frac;
     uint16_t r = 0U, g = 0U, b = 0U;
@@ -273,6 +342,20 @@ static void rgb_off(void)
     TIM_SetCompare4(RGB_TIM, 0U);
 
     rgb_pins_off();
+}
+
+/* 开灯：引脚交给 TIM3，立即刷一次当前色相 */
+static void rgb_lamp_on(void)
+{
+    rgb_pins_af();
+    rgb_show(hue);
+
+    hue += HUE_STEP;
+    if (hue >= HUE_MAX)
+    {
+        hue = 0U;
+    }
+    last_hue_ms = ms_ticks;
 }
 
 /* ==================== SOS 状态机 ==================== */
@@ -304,7 +387,7 @@ static void sos_stop(void)
     BEEP_OFF();
 }
 
-/* 每 10ms 由 SysTick 中断调用一次，按时间推进 SOS 各段 */
+/* 每 10ms 由 SysTick 中断调用一次 */
 static void sos_tick(void)
 {
     if (sos_playing == 0U)
@@ -318,7 +401,6 @@ static void sos_tick(void)
         return;
     }
 
-    /* 当前段结束，进入下一段；整轮结束后停止（只发一遍） */
     sos_index++;
     if (sos_index >= SOS_SEGMENTS)
     {
@@ -340,7 +422,184 @@ static void sos_tick(void)
     }
 }
 
-/* ==================== 外部中断服务函数 ==================== */
+/* ==================== 业务动作（按键与串口共用） ==================== */
+static uint8_t sos_toggle(void)
+{
+    sos_on = (uint8_t)(sos_on ^ 1U);
+
+    if (sos_on != 0U)
+    {
+        sos_restart();
+    }
+    else
+    {
+        sos_stop();
+    }
+
+    return sos_on;
+}
+
+static uint8_t rgb_toggle(void)
+{
+    rgb_on = (uint8_t)(rgb_on ^ 1U);
+
+    if (rgb_on != 0U)
+    {
+        rgb_lamp_on();
+    }
+    else
+    {
+        rgb_off();
+    }
+
+    return rgb_on;
+}
+
+/* ==================== 串口回响 echo ==================== */
+/* 把收到的字符原样送回，形参与内容都是 char 型 */
+static void uart_echo_char(char c)
+{
+    uart_send_char((uint8_t)c);
+}
+
+#if (UART_CMD_ENABLE != 0U)
+/* 一行最多缓存这么多字符；空闲 CMD_IDLE_MS 毫秒后判定这一行 */
+#define CMD_LINE_SIZE   16U
+#define CMD_IDLE_MS     30U
+
+static char     cmd_line[CMD_LINE_SIZE];
+static uint8_t  cmd_len     = 0U;
+static uint32_t cmd_last_ms = 0U;
+
+/* 判定已缓存的一行：整行恰好是 1 / 2 / h / ? 才算指令，其它当普通文本 */
+static void uart_exec_line(void)
+{
+    uint8_t i;
+
+    if (cmd_len == 0U)
+    {
+        return;
+    }
+
+    cmd_line[cmd_len] = '\0';
+
+    /* 去掉行尾空格 */
+    i = cmd_len;
+    while ((i > 0U) && (cmd_line[i - 1U] == ' '))
+    {
+        i--;
+        cmd_line[i] = '\0';
+    }
+    cmd_len = 0U;
+
+    if (cmd_line[1] != '\0')          /* 超过一个字符：普通文本，只回响不响应 */
+    {
+        return;
+    }
+
+    switch (cmd_line[0])
+    {
+        case '1':
+            if (sos_toggle() != 0U)
+            {
+                uart_send_str("SOS:ON\r\n");
+            }
+            else
+            {
+                uart_send_str("SOS:OFF\r\n");
+            }
+            break;
+
+        case '2':
+            if (rgb_toggle() != 0U)
+            {
+                uart_send_str("LED:ON\r\n");
+            }
+            else
+            {
+                uart_send_str("LED:OFF\r\n");
+            }
+            break;
+
+        case 'h':
+        case 'H':
+        case '?':
+            uart_send_str("CMD: 1=SOS  2=LED  h=help\r\n");
+            break;
+
+        default:
+#if (UART_ERR_HINT != 0U)
+            uart_send_str("ERR: unknown cmd, h for help\r\n");
+#endif
+            break;
+    }
+}
+#endif
+
+/* ==================== 一帧只回显最后一个字符 ==================== */
+/* 一帧 = 一次连续发来的若干个字节；空闲 FRAME_GAP_MS 毫秒或收到回车换行即算一帧结束 */
+#define FRAME_GAP_MS    30U
+
+#if (UART_ECHO_ENABLE != 0U)
+static char     echo_ch      = 0;        /* 本帧最后一个字符 */
+static uint8_t  echo_pending = 0U;       /* 1-有字符等着回显 */
+static uint32_t echo_last_ms = 0U;       /* 最后一个字符到达的时刻 */
+#endif
+
+/* 把本帧保留的那个字符回显出去（char 进、char 出） */
+static void uart_flush_echo(void)
+{
+#if (UART_ECHO_ENABLE != 0U)
+    if (echo_pending == 0U)
+    {
+        return;
+    }
+
+    echo_pending = 0U;
+    uart_echo_char(echo_ch);
+#endif
+}
+
+/* 主循环轮询：这一帧安静够久了，就把最后一个字符回显 */
+static void uart_echo_poll(void)
+{
+#if (UART_ECHO_ENABLE != 0U)
+    if ((echo_pending != 0U) && ((ms_ticks - echo_last_ms) >= FRAME_GAP_MS))
+    {
+        uart_flush_echo();
+    }
+#endif
+}
+
+/* 收到一个字符：只记住它，等这一帧结束再回显 —— 发 123 回 3，发 234 回 4 */
+static void uart_handle_cmd(char ch)
+{
+    if ((ch == '\r') || (ch == '\n'))
+    {
+        uart_flush_echo();            /* 回车/换行：这一帧到此为止，立即回显 */
+        return;
+    }
+
+#if (UART_ECHO_ENABLE != 0U)
+    echo_ch      = ch;                /* 后面的字符覆盖前面的，只留最后一个 */
+    echo_pending = 1U;
+    echo_last_ms = ms_ticks;
+#endif
+
+#if (UART_CMD_ENABLE != 0U)
+    if (cmd_len < (CMD_LINE_SIZE - 1U))
+    {
+        cmd_line[cmd_len] = ch;
+        cmd_len++;
+        cmd_last_ms = ms_ticks;
+    }
+    else
+    {
+        cmd_len = 0U;                 /* 一行太长，整行丢弃 */
+    }
+#endif
+}
+/* ==================== 中断服务函数 ==================== */
 /* PA0：K1 */
 void EXTI0_IRQHandler(void)
 {
@@ -351,12 +610,12 @@ void EXTI0_IRQHandler(void)
         return;
     }
 
-    EXTI->PR = EXTI_LINE_0;          /* 写 1 清除挂起位 */
+    EXTI->PR = EXTI_LINE_0;
 
     now = ms_ticks;
     if ((now - key1_last_ms) >= KEY_DEBOUNCE_MS)
     {
-        if (KEY1_DOWN() != 0U)       /* 确认按下时仍为高电平 */
+        if (KEY1_DOWN() != 0U)
         {
             key1_last_ms = now;
             key1_event   = 1U;
@@ -364,7 +623,7 @@ void EXTI0_IRQHandler(void)
     }
 }
 
-/* EXTI10~15 共用向量，这里只处理 PC13：K2 */
+/* EXTI10~15 共用向量，只处理 PC13：K2 */
 void EXTI15_10_IRQHandler(void)
 {
     uint32_t now;
@@ -374,7 +633,7 @@ void EXTI15_10_IRQHandler(void)
         return;
     }
 
-    EXTI->PR = EXTI_LINE_13;         /* 写 1 清除挂起位 */
+    EXTI->PR = EXTI_LINE_13;
 
     now = ms_ticks;
     if ((now - key2_last_ms) >= KEY_DEBOUNCE_MS)
@@ -387,7 +646,33 @@ void EXTI15_10_IRQHandler(void)
     }
 }
 
-/* ==================== SysTick 中断 ==================== */
+/* 串口接收：每来一个字节就塞进环形缓冲 */
+void USART1_IRQHandler(void)
+{
+    uint8_t ch;
+    uint8_t next;
+
+    /* 先处理溢出，读 DR 即可清 ORE */
+    if (USART_GetFlagStatus(UART, USART_FLAG_ORE) != RESET)
+    {
+        (void)USART_ReceiveData(UART);
+        return;
+    }
+
+    if (USART_GetITStatus(UART, USART_IT_RXNE) != RESET)
+    {
+        ch   = (uint8_t)USART_ReceiveData(UART);
+        next = (uint8_t)((rx_head + 1U) % RX_BUF_SIZE);
+
+        if (next != rx_tail)
+        {
+            rx_buf[rx_head] = ch;
+            rx_head = next;
+        }
+    }
+}
+
+/* 1ms 时基，每 10ms 推进一次 SOS */
 void SysTick_Handler(void)
 {
     static uint8_t tick10 = 0U;
@@ -398,73 +683,84 @@ void SysTick_Handler(void)
     if (tick10 >= (SOS_TICK_MS / TICK_MS))
     {
         tick10 = 0U;
-        sos_tick();                  /* 每 10ms 推进一次 SOS */
+        sos_tick();
     }
 }
 
 /* ==================== 主函数 ==================== */
 int main(void)
 {
-    uint8_t  rgb_on       = 0U;      /* 七彩灯开关标志：0-灭，1-亮 */
-    uint16_t hue          = 0U;      /* 当前色相 */
-    uint32_t last_hue_ms  = 0U;      /* 上一次色相更新时间 */
+    uint8_t uch;
 
-    rgb_init();                      /* 上电默认熄灭 */
-    beep_init();                     /* 上电默认不响 */
-    systick_init();                  /* 启动 1ms 系统时基 */
-    key_init();                      /* 配置 PA0/PC13 上升沿中断 */
+    rgb_init();            /* 上电默认熄灭 */
+    beep_init();           /* 上电默认不响 */
+    uart_init();           /* USART1 115200 */
+    systick_init();        /* 1ms 时基 */
+    key_init();            /* PA0 / PC13 上升沿中断 */
 
-    /* 允许上电后立刻按 K1/K2（否则前 50ms 内会被消抖逻辑忽略） */
+    /* 允许上电后立刻按键，不被 50ms 消抖挡住 */
     key1_last_ms = ms_ticks - KEY_DEBOUNCE_MS;
     key2_last_ms = ms_ticks - KEY_DEBOUNCE_MS;
 
+    uart_send_str("\r\n=== STM32F103 USART1 RXNE interrupt echo ===\r\n");
+    uart_send_str("Baud 115200 8-N-1. Type a char, MCU echoes it.\r\n");
+    uart_send_str("Ready.\r\n");
+
     while (1)
     {
-        /* ---- K1：按一下开始 SOS，播放中再按一下停止 ---- */
+        /* ---- 串口指令 ---- */
+        while (uart_read_char(&uch) != 0U)
+        {
+            uart_handle_cmd((char)uch);     /* 以 char 型交给回响和命令解析 */
+        }
+
+        uart_echo_poll();                   /* 一帧结束就把最后一个字符回显 */
+
+#if (UART_CMD_ENABLE != 0U)
+        /* 一段时间没有新字符，就把缓存的一行当命令判定 */
+        if ((cmd_len != 0U) && ((ms_ticks - cmd_last_ms) >= CMD_IDLE_MS))
+        {
+            uart_exec_line();
+        }
+#endif
+
+        /* ---- K1：SOS ---- */
         if (key1_event != 0U)
         {
             key1_event = 0U;
-            sos_on = (uint8_t)(sos_on ^ 1U);
 
-            if (sos_on != 0U)
+            if (sos_toggle() != 0U)
             {
-                sos_restart();
+                uart_send_str("SOS:ON\r\n");
             }
             else
             {
-                sos_stop();
+                uart_send_str("SOS:OFF\r\n");
             }
         }
 
-        /* ---- K2：按一下亮，再按一下灭 ---- */
+        /* ---- K2：七彩灯开关 ---- */
         if (key2_event != 0U)
         {
             key2_event = 0U;
-            rgb_on = (uint8_t)(rgb_on ^ 1U);
 
-            if (rgb_on != 0U)
+            if (rgb_toggle() != 0U)
             {
-                rgb_pins_af();           /* 引脚交给 TIM3 的 CH2/CH3/CH4 */
-                rgb_show(hue);           /* 立即亮起当前颜色 */
-                hue += HUE_STEP;
-                if (hue >= HUE_MAX)
-                {
-                    hue = 0U;
-                }
-                last_hue_ms = ms_ticks;
+                uart_send_str("LED:ON\r\n");
             }
             else
             {
-                rgb_off();               /* 占空比清零并强制引脚为高 */
+                uart_send_str("LED:OFF\r\n");
             }
         }
 
-        /* ---- 七彩渐变：每 20ms 更新一次色相 ---- */
+        /* ---- 七彩渐变：每 20ms 换一次色相 ---- */
         if (rgb_on != 0U)
         {
             if ((ms_ticks - last_hue_ms) >= HUE_PERIOD_MS)
             {
                 last_hue_ms = ms_ticks;
+
                 rgb_show(hue);
                 hue += HUE_STEP;
                 if (hue >= HUE_MAX)
