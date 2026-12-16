@@ -19,6 +19,8 @@
   *   3 -> 蜂鸣器 响（循环发送 SOS 摩尔斯信号，直到收到 4 或 0）
   *   4 -> 蜂鸣器 关
   *   0 -> 关闭全部系统（灯灭 + 蜂鸣器停）
+  *   5 -> 立即读取 DHT11 温湿度（PE6 单总线）并打印
+  *   6 -> DHT11 自动上报（每 2 秒打印一次温湿度）开 / 关，上电默认开
   *
   * 精准时基：
   *   SysTick = SystemCoreClock/1000，严格 1ms 中断一次。
@@ -34,6 +36,7 @@
   */
 
 #include "stm32f10x.h"
+#include "dht11.h"
 
 /* ==================== 引脚定义 ==================== */
 /* 蜂鸣器：PA8，高电平响 */
@@ -79,6 +82,7 @@
 #define HUE_TICK_MS     20U      /* 每 20ms 推进一步，一圈约 6 秒 */
 
 #define SOS_TICK_MS     10U      /* SOS 每 10ms 推进一段 */
+#define DHT11_PERIOD_MS 2000U   /* DHT11 温湿度自动上报周期 2 秒 */
 #define KEY_DEBOUNCE_MS 50U      /* 两次有效按键之间至少 50ms */
 
 /* EXTI 线掩码，直接操作寄存器，不依赖 stm32f10x_exti.c */
@@ -111,7 +115,7 @@ static const uint16_t sos_time[SOS_SEGMENTS] =
 };
 
 /* ==================== 全局状态 ==================== */
-static volatile uint32_t ms_ticks = 0U;      /* SysTick 毫秒计数，全系统唯一时基 */
+volatile uint32_t ms_ticks = 0U;             /* SysTick 毫秒计数，全系统唯一时基（dht11.c 读后补偿） */
 
 static volatile uint8_t  key1_event = 0U;    /* 中断置位、主循环清除 */
 static volatile uint8_t  key2_event = 0U;
@@ -128,6 +132,9 @@ static volatile uint8_t  rx_tail = 0U;
 
 static volatile uint8_t  rgb_on = 0U;        /* 七彩灯开关 */
 static uint16_t hue     = 0U;                /* 当前色相 */
+
+static uint8_t  dht11_auto    = 1U;   /* 1-自动上报温湿度 */
+static uint32_t last_dht11_ms = 0U;   /* 上次上报时刻 */
 
 /* ==================== 蜂鸣器 ==================== */
 static void beep_init(void)
@@ -166,6 +173,51 @@ static void uart_send_str(const char *str)
 static void uart_echo_char(char c)
 {
     uart_send_char((uint8_t)c);
+}
+
+/* 以十进制打印 0~255（不依赖 sprintf / 微库） */
+static void uart_send_u8(uint8_t v)
+{
+    char   s[4];
+    uint8_t i = 0U;
+
+    if (v >= 100U)
+    {
+        s[i] = (char)('0' + (v / 100U));
+        i++;
+    }
+
+    if (v >= 10U)
+    {
+        s[i] = (char)('0' + ((v / 10U) % 10U));
+        i++;
+    }
+
+    s[i] = (char)('0' + (v % 10U));
+    i++;
+    s[i] = '\0';
+
+    uart_send_str(s);
+}
+
+/* 读取 DHT11 并打印温湿度；传感器异常时打印 FAIL */
+static void dht11_report(void)
+{
+    uint8_t dt;
+    uint8_t dh;
+
+    if (DHT11_ReadData(&dt, &dh) == DHT11_OK)
+    {
+        uart_send_str("DHT11: TEMP=");
+        uart_send_u8(dt);
+        uart_send_str("C  HUMI=");
+        uart_send_u8(dh);
+        uart_send_str("%\r\n");
+    }
+    else
+    {
+        uart_send_str("DHT11:FAIL\r\n");
+    }
 }
 
 /* 从环形缓冲取一个字节，返回 1 表示取到 */
@@ -483,6 +535,34 @@ static void uart_handle_cmd(char ch)
             uart_send_str("ALL:OFF\r\n");
             break;
 
+        case '5':                       /* 立即读取并打印 DHT11 温湿度 */
+            dht11_report();
+            break;
+
+        case '6':                       /* DHT11 自动上报 开/关 */
+            dht11_auto = (uint8_t)(dht11_auto ^ 1U);
+
+            if (dht11_auto != 0U)
+            {
+                uart_send_str("DHT11 AUTO:ON\r\n");
+            }
+            else
+            {
+                uart_send_str("DHT11 AUTO:OFF\r\n");
+            }
+            break;
+
+        case '7':                       /* 硬件测试：蜂鸣器引脚直接通电（常响） */
+            sos_stop();                 /* 先停 SOS 状态机，避免它改写电平 */
+            BEEP_ON();
+            uart_send_str("BEEP DIRECT ON\r\n");
+            break;
+
+        case '8':                       /* 硬件测试结束：蜂鸣器断电 */
+            sos_stop();
+            uart_send_str("BEEP DIRECT OFF\r\n");
+            break;
+
         case '\r':
         case '\n':
         case ' ':
@@ -598,6 +678,7 @@ int main(void)
     rgb_init();            /* 上电默认灯灭 */
     beep_init();           /* 上电默认不响 */
     uart_init();           /* USART1 115200 */
+    DHT11_Init();          /* PE6 单总线温湿度传感器 */
     systick_init();        /* 精准 1ms 系统时钟 */
     key_init();            /* PA0 / PC13 上升沿中断 */
 
@@ -606,6 +687,7 @@ int main(void)
 
     uart_send_str("\r\n=== STM32F103 SysTick + USART1 control ===\r\n");
     uart_send_str("1=LED ON  2=LED OFF  3=BEEP ON  4=BEEP OFF  0=ALL OFF\r\n");
+    uart_send_str("5=DHT11 read  6=DHT11 auto ON/OFF\r\n");
     uart_send_str("Ready.\r\n");
 
     while (1)
@@ -614,6 +696,18 @@ int main(void)
         while (uart_read_char(&uch) != 0U)
         {
             uart_handle_cmd((char)uch);
+        }
+
+        /* ---- DHT11：每 2 秒自动打印一次温湿度 ----
+           读取约 4ms，期间 SysTick 节拍事后补偿、PWM 由硬件运行，
+           蜂鸣器 SOS 与七彩灯均不受影响 */
+        if (dht11_auto != 0U)
+        {
+            if ((ms_ticks - last_dht11_ms) >= DHT11_PERIOD_MS)
+            {
+                last_dht11_ms = ms_ticks;
+                dht11_report();
+            }
         }
 
         /* ---- K1：蜂鸣器 SOS 开/关 ---- */
