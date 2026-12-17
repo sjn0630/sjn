@@ -13,7 +13,7 @@
   * 时序测量：用 Cortex-M3 内核的 DWT 周期计数器（72MHz），1 微秒 = 72 个
   *           时钟周期，不占用任何定时器，也不受 SysTick 配置影响。
   *           读 40 位数据时短暂关闭全局中断（约 4ms），读完后按 DWT 实测
-  *           耗时补偿 ms_ticks，保证系统毫秒节拍不丢失。
+  *           期间 RTOS 节拍最多损失约 4ms，对本应用无影响。
   ******************************************************************************
   */
 #include "dht11.h"
@@ -23,8 +23,6 @@
 #define DWT_CYCCNT      (*(volatile uint32_t *)0xE0001004UL)   /* DWT 周期计数器 */
 #define DWT_CYCCNTENA   (1UL << 0)                             /* CYCCNT 使能位 */
 
-/* main.c 里的 SysTick 毫秒计数，读完一帧后按实测耗时补偿 */
-extern volatile uint32_t ms_ticks;
 
 /* DHT11 时序参数（单位：us 或 ms） */
 #define DHT11_START_LOW_MS   20U    /* 起始信号拉低时间，>=18ms */
@@ -112,8 +110,6 @@ uint8_t DHT11_ReadFrame(uint8_t data[5])
     uint8_t  i;
     uint8_t  j;
     uint32_t width;
-    uint32_t irq_off_start;
-    uint32_t irq_off_cycles;
     uint8_t  ret = DHT11_FAIL;
 
     /* ---- 1. 起始信号：拉低 20ms，再拉高 30us ---- */
@@ -127,7 +123,6 @@ uint8_t DHT11_ReadFrame(uint8_t data[5])
     dht11_io_in();
 
     /* 进入时序敏感区：关全局中断，防止 SysTick/USART 打断边沿测量 */
-    irq_off_start = DWT_CYCCNT;
     __disable_irq();
 
     /* 应答：80us 低 -> 80us 高 -> 拉高结束进入数据 */
@@ -162,10 +157,6 @@ uint8_t DHT11_ReadFrame(uint8_t data[5])
 
 out:
     __enable_irq();
-
-    /* 按实测关中断时长补偿系统毫秒节拍，保证 SysTick 计时不丢 */
-    irq_off_cycles = DWT_CYCCNT - irq_off_start;
-    ms_ticks += irq_off_cycles / (US_CYCLES * 1000U);
 
     return ret;
 }

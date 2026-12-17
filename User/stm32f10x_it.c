@@ -109,9 +109,11 @@ void UsageFault_Handler(void)
   * @param  None
   * @retval None
   */
+#if 0   /* FreeRTOS 接管：vPortSVCHandler 映射为 SVC_Handler（见 FreeRTOSConfig.h） */
 void SVC_Handler(void)
 {
 }
+#endif
 
 /**
   * @brief  This function handles Debug Monitor exception.
@@ -127,19 +129,23 @@ void DebugMon_Handler(void)
   * @param  None
   * @retval None
   */
+#if 0   /* FreeRTOS 接管：xPortPendSVHandler 映射为 PendSV_Handler */
 void PendSV_Handler(void)
 {
 }
+#endif
 
 /**
   * @brief  This function handles SysTick Handler.
   * @param  None
   * @retval None
   */
+#if 0   /* FreeRTOS 接管：xPortSysTickHandler 映射为 SysTick_Handler（1ms 内核节拍） */
 void SysTick_Handler(void)
 {
 
 }
+#endif
 
 
 /******************************************************************************/
