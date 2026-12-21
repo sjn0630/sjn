@@ -31,6 +31,7 @@ static void app_task_create(TaskFunction_t func, const char *name,
 int main(void)
 {
     uint8_t      lse_ok;
+    uint8_t      mpu_id;
     TaskHandle_t key_task_handle = NULL;
 
     /* 4 bits pre-emption priority, 0 bits sub-priority (required by FreeRTOS) */
@@ -54,25 +55,24 @@ int main(void)
     TPAD_Init();                       /* calibrates the TPAD baseline       */
     USART_Printf("[INIT] TPAD ok, baseline=%u\r\n", (unsigned int)TPAD_GetBaseline());
 
-    /* MPU6050 wiring check on PB8(SCL)/PB9(SDA): a present chip answers 0x68 */
+    /* MPU6050 on PB8(SCL)/PB9(SDA): wake up, +/-2 g, DLPF, 50 Hz output */
+    mpu_id = MPU6050_Init();
+    if (mpu_id == 0x68u)
     {
-        uint8_t mpu_id = MPU6050_SelfTest();
-        if (mpu_id == 0x68u)
-        {
-            USART_Printf("[INIT] MPU6050 WHO_AM_I = 0x68, wiring OK\r\n");
-        }
-        else if (mpu_id == 0xFFu)
-        {
-            USART_Printf("[INIT] MPU6050 WHO_AM_I = 0xFF, NO ANSWER - check SCL/SDA/power\r\n");
-        }
-        else
-        {
-            USART_Printf("[INIT] MPU6050 WHO_AM_I = 0x%02X, unexpected chip\r\n",
-                         (unsigned int)mpu_id);
-        }
+        USART_Printf("[INIT] MPU6050 WHO_AM_I = 0x68, online (50Hz +/-2g)\r\n");
+    }
+    else if (mpu_id == 0xFFu)
+    {
+        USART_Printf("[INIT] MPU6050 WHO_AM_I = 0xFF, NO ANSWER - check SCL/SDA/power\r\n");
+    }
+    else
+    {
+        USART_Printf("[INIT] MPU6050 WHO_AM_I = 0x%02X, unexpected chip\r\n",
+                     (unsigned int)mpu_id);
     }
 
     APP_StateInit();                   /* power-on state of g_sys            */
+    g_sys.mpu_online = (mpu_id == 0x68u) ? 1u : 0u;
     USART_Printf("[INIT] state ok, commands: 1 2 3 4 0\r\n");
 
     /* ---- tasks --------------------------------------------------------- */
@@ -80,6 +80,7 @@ int main(void)
     app_task_create(vTaskBeep, "BEEP", APP_TASK_STACK_BEEP, APP_PRIO_BEEP, NULL);
     app_task_create(vTaskCmd,  "CMD",  APP_TASK_STACK_CMD,  APP_PRIO_CMD,  NULL);
     app_task_create(vTaskDht,  "DHT",  APP_TASK_STACK_DHT,  APP_PRIO_DHT,  NULL);
+    app_task_create(vTaskStep, "STEP", APP_TASK_STACK_STEP, APP_PRIO_STEP, NULL);
     app_task_create(vTaskUi,   "UI",   APP_TASK_STACK_UI,   APP_PRIO_UI,   NULL);
     app_task_create(vTaskKey,  "KEY",  APP_TASK_STACK_KEY,  APP_PRIO_KEY,  &key_task_handle);
 

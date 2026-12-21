@@ -12,6 +12,7 @@
 #define APP_TASK_STACK_CMD    320u
 #define APP_TASK_STACK_DHT    320u
 #define APP_TASK_STACK_UI     448u
+#define APP_TASK_STACK_STEP   384u
 
 /* Task priorities (higher number = higher priority) */
 #define APP_PRIO_LED          1u
@@ -20,6 +21,7 @@
 #define APP_PRIO_KEY          3u
 #define APP_PRIO_CMD          3u
 #define APP_PRIO_UI           3u
+#define APP_PRIO_STEP         3u
 
 typedef enum
 {
@@ -37,8 +39,8 @@ typedef enum
     KEY_EVT_TPAD_TAP           /* TPAD1 tap  : next page       */
 } key_event_t;
 
-/* Shared state.  Only single bytes are written, so every read in the UI task
- * is atomic on Cortex-M3; no lock is needed. */
+/* Shared state.  Each field has a single writer task, and aligned 8/16/32-bit
+ * loads/stores are atomic on Cortex-M3, so no lock is needed. */
 typedef struct
 {
     volatile uint8_t  led_on;         /* 1 = 7-colour cycle running            */
@@ -53,6 +55,10 @@ typedef struct
     volatile uint8_t  dht_humi_dec;   /* humidity, decimal digit               */
     volatile uint8_t  last_key;       /* key_event_t                           */
     volatile char     last_cmd;       /* last valid UART command, 0 = none     */
+    volatile uint8_t  mpu_online;     /* 1 = MPU6050 answered on the I2C bus   */
+    volatile uint8_t  activity;       /* step_activity_t: STILL/WALKING/RUNNING */
+    volatile uint16_t cadence;        /* steps per minute (SPM), 10 s window   */
+    volatile uint32_t steps;          /* total steps since power-on            */
 } app_state_t;
 
 extern app_state_t g_sys;
@@ -64,5 +70,6 @@ void vTaskBeep(void *pvParameters);
 void vTaskKey(void *pvParameters);
 void vTaskCmd(void *pvParameters);
 void vTaskDht(void *pvParameters);
+void vTaskStep(void *pvParameters);
 
 #endif /* __APP_CTRL_H */

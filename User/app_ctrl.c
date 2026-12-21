@@ -5,6 +5,8 @@
 #include "bsp_usart.h"
 #include "bsp_dht11.h"
 #include "bsp_lcd.h"
+#include "bsp_mpu6050.h"
+#include "app_step.h"
 #include <stdio.h>
 
 app_state_t g_sys;
@@ -352,6 +354,81 @@ void vTaskDht(void *pvParameters)
 }
 
 /* =========================================================================
+ * Step task: samples the MPU6050 at 50 Hz, runs the pedometer algorithm,
+ * and prints the fixed [DATA] line once per second.
+ * ========================================================================= */
+static uint32_t app_now_ms(void)
+{
+    /* configTICK_RATE_HZ = 1000 -> 1 tick = 1 ms */
+    return (uint32_t)xTaskGetTickCount() * (uint32_t)portTICK_PERIOD_MS;
+}
+
+static const char *app_activity_str(uint8_t activity)
+{
+    switch (activity)
+    {
+    case ACT_WALKING: return "WALKING";
+    case ACT_RUNNING: return "RUNNING";
+    default:          return "STILL";
+    }
+}
+
+void vTaskStep(void *pvParameters)
+{
+    TickType_t last = xTaskGetTickCount();
+    uint32_t   last_print;
+    int16_t    ax;
+    int16_t    ay;
+    int16_t    az;
+    uint16_t   spm;
+
+    (void)pvParameters;
+
+#if (MPU_USE_INT != 0)
+    /* optional: MPU6050 INT pin (PB6) wakes this task on every new sample */
+    MPU6050_ConfigDataReadyInt(xTaskGetCurrentTaskHandle());
+#endif
+
+    StepAlgo_Init(app_now_ms());
+    last_print = app_now_ms();
+
+    for (;;)
+    {
+#if (MPU_USE_INT != 0)
+        /* woken by the INT pin; the 100 ms timeout is a polling fallback
+         * in case the interrupt line gets disconnected */
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+#else
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(STEP_SAMPLE_MS));   /* 50 Hz */
+#endif
+
+        if ((g_sys.mpu_online != 0u) &&
+            (MPU6050_ReadAccelMg(&ax, &ay, &az) == 0u))
+        {
+            StepAlgo_Feed(ax, ay, az, app_now_ms());
+        }
+
+        /* fixed [DATA] report once per second */
+        if ((app_now_ms() - last_print) >= 1000u)
+        {
+            last_print     = app_now_ms();
+            g_sys.steps    = StepAlgo_GetSteps();
+            spm            = StepAlgo_GetCadence(app_now_ms());
+            g_sys.cadence  = spm;
+            g_sys.activity = StepAlgo_GetActivity(spm);
+
+            USART_Printf("[DATA] Temp=%u.%u C  Humi=%u.%u %%RH  Steps=%06lu  Cadence=%03uSPM  Activity=%s  MPU=%s\r\n",
+                         (unsigned int)g_sys.dht_temp, (unsigned int)g_sys.dht_temp_dec,
+                         (unsigned int)g_sys.dht_humi, (unsigned int)g_sys.dht_humi_dec,
+                         (unsigned long)g_sys.steps,
+                         (unsigned int)g_sys.cadence,
+                         app_activity_str(g_sys.activity),
+                         (g_sys.mpu_online != 0u) ? "ONLINE" : "OFFLINE");
+        }
+    }
+}
+
+/* =========================================================================
  * Power-on defaults
  * ========================================================================= */
 void APP_StateInit(void)
@@ -368,4 +445,8 @@ void APP_StateInit(void)
     g_sys.dht_humi_dec  = 0u;
     g_sys.last_key      = (uint8_t)KEY_EVT_NONE;
     g_sys.last_cmd      = 0;
+    g_sys.mpu_online    = 0u;                      /* set by main after init  */
+    g_sys.activity      = (uint8_t)ACT_STILL;
+    g_sys.cadence       = 0u;
+    g_sys.steps         = 0u;
 }

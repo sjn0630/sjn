@@ -1,5 +1,6 @@
 #include "app_ui.h"
 #include "app_ctrl.h"
+#include "app_step.h"
 #include "bsp_lcd.h"
 #include "bsp_tpad.h"
 #include "bsp_rtc.h"
@@ -30,7 +31,7 @@
 #define FOOTER_Y      286u
 #define FOOTER_H      28u
 
-#define PAGE_COUNT    3u
+#define PAGE_COUNT    4u
 
 /* UI task timing: 20 ms loop -> TPAD scan every 20 ms, refresh every 100 ms */
 #define UI_LOOP_MS      20u
@@ -51,6 +52,9 @@ static uint32_t s_sh_led;
 static uint8_t  s_sh_beep;
 static uint8_t  s_sh_cmd;
 static uint8_t  s_sh_key;
+static uint32_t s_sh_steps;
+static uint32_t s_sh_cad_act;
+static uint8_t  s_sh_mpu;
 
 static void ui_shadow_reset(void)
 {
@@ -62,6 +66,9 @@ static void ui_shadow_reset(void)
     s_sh_beep       = 0xFFu;
     s_sh_cmd        = 0xFFu;
     s_sh_key        = 0xFFu;
+    s_sh_steps      = 0xFFFFFFFFu;
+    s_sh_cad_act    = 0xFFFFFFFFu;
+    s_sh_mpu        = 0xFFu;
 }
 
 /* =========================================================================
@@ -74,7 +81,7 @@ static void ui_draw_header(void)
     /* "PAGE n/3" */
     buf[0] = 'P'; buf[1] = 'A'; buf[2] = 'G'; buf[3] = 'E'; buf[4] = ' ';
     buf[5] = (char)('1' + s_page);
-    buf[6] = '/'; buf[7] = '3'; buf[8] = '\0';
+    buf[6] = '/'; buf[7] = '4'; buf[8] = '\0';
 
     LCD_FillRect(0, 0, LCD_WIDTH, HEADER_H, C_HEADER);
     LCD_DrawString(8, 6, "STM32 MONITOR", &font_8x16, C_TEXT, C_HEADER);
@@ -442,6 +449,108 @@ static void ui_page3_static(void)
 }
 
 /* =========================================================================
+ * PAGE 4 : pedometer / motion (MPU6050)
+ * ========================================================================= */
+static void ui_page4_static(void)
+{
+    LCD_FillRect(0, 32, LCD_WIDTH, FOOTER_Y - 32u, C_BG);
+
+    LCD_DrawString(14, 40, "STEPS", &font_8x16, C_ACCENT, C_BG);
+    LCD_FillRect(10, 112, 220, 2, C_LINE);
+
+    LCD_DrawString(14, 122, "CADENCE", &font_8x16, C_ACCENT, C_BG);
+    LCD_DrawString(14, 186, "ACTIVITY", &font_8x16, C_ACCENT, C_BG);
+
+    LCD_FillRect(10, 246, 220, 2, C_LINE);
+    LCD_DrawString(14, 270, "WALK/RUN TO COUNT STEPS", &font_8x16, C_MUTED, C_BG);
+}
+
+static void ui_page4_steps(void)
+{
+    char     buf[7];
+    uint32_t v = g_sys.steps % 1000000u;         /* display 6 digits max */
+    uint8_t  i;
+
+    for (i = 0u; i < 6u; i++)
+    {
+        buf[5u - i] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    buf[6] = '\0';
+
+    LCD_FillRect(44, 58, 152, 44, C_BG);
+    LCD_DrawString(48, 60, buf, &font_24x40, C_TEXT, C_BG);   /* 6*24 = 144 px */
+}
+
+static void ui_page4_cadence(void)
+{
+    char     buf[8];
+    uint16_t spm = (g_sys.cadence > 999u) ? 999u : g_sys.cadence;
+
+    buf[0] = (char)('0' + (spm / 100u) % 10u);
+    buf[1] = (char)('0' + (spm / 10u) % 10u);
+    buf[2] = (char)('0' + (spm % 10u));
+    buf[3] = ' '; buf[4] = 'S'; buf[5] = 'P'; buf[6] = 'M'; buf[7] = '\0';
+
+    LCD_FillRect(10, 140, 140, 36, C_BG);
+    LCD_DrawString(14, 142, buf, &font_16x32, C_TEXT, C_BG);
+}
+
+static void ui_page4_activity(void)
+{
+    const char *txt;
+    uint16_t    col;
+
+    switch (g_sys.activity)
+    {
+    case ACT_WALKING: txt = "WALKING"; col = C_GREEN; break;
+    case ACT_RUNNING: txt = "RUNNING"; col = C_RED;   break;
+    default:          txt = "STILL";   col = C_MUTED; break;
+    }
+
+    LCD_FillRect(10, 204, 160, 36, C_BG);
+    LCD_DrawString(14, 206, txt, &font_16x32, col, C_BG);
+}
+
+static void ui_page4_mpu(void)
+{
+    LCD_FillRect(10, 252, 220, 18, C_BG);
+    if (g_sys.mpu_online != 0u)
+    {
+        LCD_DrawString(14, 254, "MPU6050: ONLINE", &font_8x16, C_GREEN, C_BG);
+    }
+    else
+    {
+        LCD_DrawString(14, 254, "MPU6050: OFFLINE CHECK PB8/PB9", &font_8x16, C_RED, C_BG);
+    }
+}
+
+static void ui_refresh_page4(void)
+{
+    uint32_t key;
+
+    if (g_sys.steps != s_sh_steps)
+    {
+        s_sh_steps = g_sys.steps;
+        ui_page4_steps();
+    }
+
+    key = ((uint32_t)g_sys.cadence << 8) | (uint32_t)g_sys.activity;
+    if (key != s_sh_cad_act)
+    {
+        s_sh_cad_act = key;
+        ui_page4_cadence();
+        ui_page4_activity();
+    }
+
+    if (g_sys.mpu_online != s_sh_mpu)
+    {
+        s_sh_mpu = g_sys.mpu_online;
+        ui_page4_mpu();
+    }
+}
+
+/* =========================================================================
  * Page dispatcher
  * ========================================================================= */
 static void ui_refresh_dynamic(void)
@@ -453,6 +562,10 @@ static void ui_refresh_dynamic(void)
     else if (s_page == 1u)
     {
         ui_refresh_page2();
+    }
+    else if (s_page == 3u)
+    {
+        ui_refresh_page4();
     }
     else
     {
@@ -472,6 +585,10 @@ static void ui_draw_full(void)
     else if (s_page == 1u)
     {
         ui_page2_static();
+    }
+    else if (s_page == 3u)
+    {
+        ui_page4_static();
     }
     else
     {
